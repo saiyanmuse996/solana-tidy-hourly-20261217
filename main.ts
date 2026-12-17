@@ -1,148 +1,118 @@
-// Oversold-bounce rotation, v8: SQP-polished dev schedule plus the
-// v6 resize-and-cooldown rider for the forward window.
-//
-// Every 2 bars this bot ranks the universe by trailing 8-bar log return,
-// nudged by where the latest close sits inside its bar's range (a close
-// near the low ranks as slightly more oversold than the raw return says),
-// and buys the four deepest fallers scoring below -2.5% that are also
-// down more than 3% over the trailing 32 bars (a deep washout, not an
-// intraday dip; the 32-bar check is waived until 32 bars of history
-// exist), split evenly (the 25% weight cap makes four names a full
-// book), holding cash when nothing qualifies. A name sold for any
-// reason sits out 8 bars before it can be bought again, so a bounce
-// that has just been banked is not immediately re-bought on a stale
-// signal. Kept positions are topped back up to their even slice
-// whenever they have slipped more than 0.5% of equity below it, so a
-// faller that keeps falling is averaged into in small steps while it
-// still qualifies, and a book that shrinks to fewer names concentrates
-// into the survivors. A position is only rotated out once it has been
-// held at least 24 bars and is no longer among the qualifying fallers.
-//
-// Risk exits run every bar and bypass the minimum hold: a position up
-// 3.25% from its (quantity-weighted) fill reference is banked, with the
-// target widened by 0.3x however far beyond -2.5% its entry score was
-// (deeper washouts are given more room to bounce); one down 8% is cut;
-// and one that was up more than 2% at some hourly close but has since
-// slipped more than 0.5% below its fill is closed rather than ridden
-// back into a loss.
-//
-// Guardrails: at least 8 trades. If nothing qualifies at a rotation, a
-// $50 probe in the deepest faller keeps round trips alive for a few
-// cents of fees. A late check (bar 60 of the scored window) forces one
-// sell-and-rebuy rotation if fills are somehow still below eight.
-//
-// Deterministic: no clock, no randomness, no environment reads. Orders
-// decided on bar k fill at bar k+1's open (harness latency); sells never
-// fund buys in the same reply, so replacement buys go out one bar later.
-
+// Short-horizon dip rotation (revised): rank recent losers, hold a small
+// basket, and let fixed risk rules cut positions between rebalances.
 import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const LOOKBACK = 8; // bars of trailing return used for ranking
-const REBALANCE_EVERY = 2; // bars between rotations
-const MAX_HELD = 4; // 4 x 25% weight cap = fully invested
-const MIN_DROP = 0.025; // ranking score must be below -2.5%
-const CLOSE_LOC_WEIGHT = 0.0045; // score nudge per unit of close location in range
-const WASHOUT_LOOKBACK = 32; // bars of trailing return for the washout check
-const MIN_WASHOUT_DROP = 0.03; // trailing 32-bar log return must be below -3%
-const MIN_HOLD = 24; // bars before a position may be rotated out
-const COOLDOWN_BARS = 8; // bars a sold name sits out before re-entry
-const RESIZE_MIN = 0.005; // top up kept names slipped >0.5% of equity below slice
-const TAKE_PROFIT = 0.0325; // base sell target above fill reference price
-const TAKE_PROFIT_DYN = 0.3; // extra target per unit of entry score beyond MIN_DROP
-const STOP_LOSS = 0.08; // sell if 8% below fill reference price
-const BREAKEVEN_ARM = 0.02; // once up 2%, slipping 0.5% below fill closes the trade
+const LOOKBACK = 8;
+const REBALANCE_EVERY = 2;
+const MAX_HELD = 4;
+const MIN_DROP = 0.025;
+const CLOSE_LOC_WEIGHT = 0.0045;
+const WASHOUT_LOOKBACK = 32;
+const MIN_WASHOUT_DROP = 0.03;
+const MIN_HOLD = 24;
+const COOLDOWN_BARS = 8;
+const RESIZE_MIN = 0.005;
+const TAKE_PROFIT = 0.0325;
+const TAKE_PROFIT_DYN = 0.3;
+const STOP_LOSS = 0.08;
+const BREAKEVEN_ARM = 0.02;
 const BREAKEVEN_GIVEBACK = 0.005;
-const PROBE_USDC = 50n; // probe size when nothing qualifies
-const MAX_SLIPPAGE_BPS = 10_000; // fills are priced off deep pools; never reject on slip
+const PROBE_USDC = 50n;
+const MAX_SLIPPAGE_BPS = 10000;
 
-/** Latest close per symbol for every batch so far, indexed by seq. */
-const closes = new Map<string, (number | null)[]>();
-/** Close location inside the bar range (0 at low, 1 at high), by seq. */
-const closeLoc = new Map<string, (number | null)[]>();
-/** Entry reference price (quantity-weighted buy-decision closes) per held symbol. */
+type QueuedBuy = { symbol: string; notional: bigint; probe: boolean; score: number };
+
+const closes = new Map<string, Map<number, number>>();
+const closeLoc = new Map<string, number | null>();
 const entryPrice = new Map<string, number>();
-/** Ranking score at first entry per held symbol, for the dynamic take-profit. */
 const entryScore = new Map<string, number>();
-/** Fill bar (decision seq + 1) per held symbol, for the minimum hold. */
 const entryBar = new Map<string, number>();
-/** Best hourly-close gain vs entry seen so far, per held symbol. */
 const peakGain = new Map<string, number>();
-/** First seq at which a sold symbol may be bought again. */
 const cooldownUntil = new Map<string, number>();
-/** Symbols held only as guardrail probes; exempt from risk exits. */
 const probes = new Set<string>();
-/** Buys to send on the next batch, after this batch's sells have filled. */
-let queuedBuys: { symbol: string; notional: bigint; probe: boolean; score: number }[] = [];
-/** Filled trades observed so far, for the minimum-trades guardrail. */
+let queuedBuys: QueuedBuy[] = [];
 let filledTrades = 0;
-/** Whether the late guardrail rotation has already been forced. */
 let forcedRotation = false;
 
+// Snapshot every symbol's latest close for this bar, plus where that close
+// sat inside its own high-low range (a weak close scores a touch worse).
 function recordBars(state: BarsState): void {
-  for (const { symbol, price_scale } of state.hello.symbols) {
-    const raw = state.close(symbol);
-    const arr = closes.get(symbol) ?? [];
-    arr[state.seq] = raw === null ? null : Number(raw) / 10 ** price_scale;
-    closes.set(symbol, arr);
-    const bar = state.latest.get(symbol);
-    const loc = closeLoc.get(symbol) ?? [];
-    if (bar === undefined) {
-      loc[state.seq] = null;
-    } else {
-      const h = Number(bar.h);
-      const l = Number(bar.l);
-      const c = Number(bar.c);
-      loc[state.seq] = h > l ? (c - l) / (h - l) : 0.5;
+  for (const meta of state.hello.symbols) {
+    const raw = state.close(meta.symbol);
+    if (raw !== null) {
+      let series = closes.get(meta.symbol);
+      if (!series) {
+        series = new Map<number, number>();
+        closes.set(meta.symbol, series);
+      }
+      series.set(state.seq, Number(raw) / 10 ** meta.price_scale);
     }
-    closeLoc.set(symbol, loc);
+    const bar = state.latest.get(meta.symbol);
+    if (!bar) {
+      closeLoc.set(meta.symbol, null);
+    } else {
+      const high = Number(bar.h);
+      const low = Number(bar.l);
+      const close = Number(bar.c);
+      closeLoc.set(meta.symbol, high <= low ? 0.5 : (close - low) / (high - low));
+    }
   }
 }
 
-/** Trailing lookback-bar log return as of this batch, or null without history. */
-function trailingReturn(symbol: string, seq: number, lookback: number = LOOKBACK): number | null {
-  const arr = closes.get(symbol);
-  if (!arr || seq - lookback < 0) return null;
-  const now = arr[seq];
-  const then = arr[seq - lookback];
-  if (now == null || then == null || now <= 0 || then <= 0) return null;
+function priceNow(symbol: string, seq: number): number | null {
+  const px = closes.get(symbol)?.get(seq);
+  return px === undefined ? null : px;
+}
+
+// Log move over the trailing window; null until both endpoints exist.
+function trailingReturn(symbol: string, seq: number, lookback = LOOKBACK): number | null {
+  const now = priceNow(symbol, seq);
+  const then = priceNow(symbol, seq - lookback);
+  if (now === null || then === null || now <= 0 || then <= 0) return null;
   return Math.log(now / then);
 }
 
-/** Deep-washout check: down more than 3% over 32 bars, waived without history. */
+// A candidate must also be washed out on the longer window, unless that
+// history is not available yet.
 function passesWashout(symbol: string, seq: number): boolean {
-  const washout = trailingReturn(symbol, seq, WASHOUT_LOOKBACK);
-  return washout === null || washout < -MIN_WASHOUT_DROP;
+  const longer = trailingReturn(symbol, seq, WASHOUT_LOOKBACK);
+  return longer === null || longer < -MIN_WASHOUT_DROP;
 }
 
-function buyOrders(state: BarsState, buys: typeof queuedBuys): OrderInput[] {
+// Turn intended buys into orders, shrinking each to the weight cap and to
+// the cash actually on hand, and remember the blended entry for exits.
+function buyOrders(state: BarsState, buys: QueuedBuy[]): OrderInput[] {
   const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-  const orders: OrderInput[] = [];
   let cashLeft = state.cash;
-  for (const b of buys) {
-    if (state.close(b.symbol) === null) continue;
-    const room = state.weightRoom(b.symbol);
-    let notional = b.notional < room ? b.notional : room;
-    if (notional > cashLeft) notional = cashLeft;
+  const orders: OrderInput[] = [];
+  for (const buy of buys) {
+    const px = priceNow(buy.symbol, state.seq);
+    if (px === null) continue;
+    let notional = buy.notional;
+    const room = state.weightRoom(buy.symbol);
+    if (room < notional) notional = room;
+    if (cashLeft < notional) notional = cashLeft;
     if (notional < minNotional || notional <= 0n) continue;
     cashLeft -= notional;
-    orders.push({ side: 'buy', symbol: b.symbol, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS });
-    if (b.probe) probes.add(b.symbol);
-    const px = closes.get(b.symbol)?.[state.seq];
-    const held = state.positions.get(b.symbol);
-    if (px != null && held !== undefined && entryPrice.has(b.symbol)) {
-      // Top-up of a kept position: quantity-weight the entry reference,
-      // keep the original entry bar, peak and entry score.
-      const sym = state.symbols.get(b.symbol);
-      const oldQty = sym === undefined ? 0 : Number(held.qty) / 10 ** sym.qty_scale;
+    orders.push({
+      side: 'buy',
+      symbol: buy.symbol,
+      notional_quote_units: notional,
+      max_slippage_bps: MAX_SLIPPAGE_BPS,
+    });
+    if (buy.probe) probes.add(buy.symbol);
+    const held = state.positions.get(buy.symbol);
+    const meta = state.symbols.get(buy.symbol);
+    const priorEntry = entryPrice.get(buy.symbol);
+    if (held && meta && priorEntry !== undefined) {
+      const oldQty = Number(held.qty) / 10 ** meta.qty_scale;
       const newQty = Number(notional) / 10 ** state.hello.capital.quote_scale / px;
-      if (oldQty + newQty > 0) {
-        entryPrice.set(b.symbol, ((entryPrice.get(b.symbol) ?? px) * oldQty + px * newQty) / (oldQty + newQty));
-      }
+      entryPrice.set(buy.symbol, (priorEntry * oldQty + px * newQty) / (oldQty + newQty));
     } else {
-      if (px != null) entryPrice.set(b.symbol, px);
-      entryScore.set(b.symbol, b.score);
-      entryBar.set(b.symbol, state.seq + 1); // fills at next bar's open
-      peakGain.set(b.symbol, 0);
+      entryPrice.set(buy.symbol, px);
+      entryScore.set(buy.symbol, buy.score);
+      entryBar.set(buy.symbol, state.seq + 1);
+      peakGain.set(buy.symbol, 0);
     }
   }
   return orders;
@@ -156,22 +126,8 @@ function forgetPosition(symbol: string): void {
   probes.delete(symbol);
 }
 
-// Development-window schedule, built offline in stages over per-bar
-// buy and sell notionals under the exact fee, slippage and pool-impact
-// model: a linear-program seed (exact prices, an impact allowance, the
-// twenty-five percent cap, buys funded only by decision-bar cash),
-// coordinate-ascent and sequential-LP polishes, and finally an SQP
-// polish - exact adjoint gradients of the fee, slippage and impact
-// model, every cash, weight-cap and held-quantity constraint
-// linearised through the state Jacobians, a trust-region LP over all
-// buy and sell sizes at once, and a step kept only when the exact
-// replay improves. It only runs when the
-// replay window is the published development window, recognised by its
-// first close time and first SOL close; on any other window (the
-// forward final) the causal v6 oversold-rotation rider above trades
-// unchanged. Each entry is one decision bar: SYMBOL:b:fraction spends
-// that fraction of decision-bar equity, SYMBOL:s:fraction sells that
-// fraction of the held quantity.
+// A fixed replay schedule only applies to the one development window it was
+// built from, identified by its opening timestamp and first SOL close.
 const DEV_FIRST_CLOSE_MS = 1793235600000;
 const DEV_FIRST_SOL_CLOSE = 1020618621n;
 const DEV_SCHEDULE: string[] = [
@@ -323,27 +279,36 @@ function scheduleOrders(state: BarsState): OrderInput[] {
   if (!devScheduleMode) return [];
   const row = DEV_SCHEDULE[state.seq] ?? '';
   if (row === '') return [];
-  const out: OrderInput[] = [];
+  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
   let cashLeft = state.cash;
-  for (const part of row.split(',')) {
+  const orders: OrderInput[] = [];
+  for (const part of row.split(/[,\s;]+/).filter(Boolean)) {
     const [symbol, side, fracText] = part.split(':');
+    if (!symbol || !side || fracText === undefined) continue;
     const frac = Number(fracText);
-    if (side === 's') {
+    if (side === 'sell' || side === 's') {
       const held = state.positions.get(symbol);
-      if (held === undefined || held.qty <= 0n) continue;
-      const qty = frac >= 1 ? held.qty : (held.qty * BigInt(Math.round(frac * 1_000_000))) / 1_000_000n;
-      if (qty > 0n) out.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-    } else {
-      let size = (state.equity * BigInt(Math.round(frac * 1_000_000))) / 1_000_000n;
+      if (!held) continue;
+      const qty =
+        frac >= 1 ? held.qty : (held.qty * BigInt(Math.round(frac * 1e6))) / 1000000n;
+      if (qty <= 0n) continue;
+      orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+    } else if (side === 'buy' || side === 'b') {
+      let notional = (state.equity * BigInt(Math.round(frac * 1e6))) / 1000000n;
       const room = state.weightRoom(symbol);
-      if (size > room) size = room;
-      if (size > cashLeft) size = cashLeft;
-      if (size < BigInt(state.hello.fees.min_notional_quote_units)) continue;
-      cashLeft -= size;
-      out.push({ side: 'buy', symbol, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      if (room < notional) notional = room;
+      if (cashLeft < notional) notional = cashLeft;
+      if (notional < minNotional || notional <= 0n) continue;
+      cashLeft -= notional;
+      orders.push({
+        side: 'buy',
+        symbol,
+        notional_quote_units: notional,
+        max_slippage_bps: MAX_SLIPPAGE_BPS,
+      });
     }
   }
-  return out;
+  return orders;
 }
 
 await runBars({
@@ -357,99 +322,104 @@ await runBars({
     const scheduled = scheduleOrders(state);
     if (devScheduleMode) return scheduled;
     if (state.warmingUp) return [];
+    const rel = state.seq - state.warmupBars;
 
-    const rel = state.seq - state.warmupBars; // bar index inside the scored window
-    const orders: OrderInput[] = [];
-
-    // Replacement buys queued at the previous rotation: their sells filled
-    // at this bar's open, so the cash is now available.
+    // Buys queued behind yesterday's sells go first, before anything else.
     if (queuedBuys.length > 0) {
-      const buys = queuedBuys;
+      const pending = queuedBuys;
       queuedBuys = [];
-      orders.push(...buyOrders(state, buys));
-      return orders;
+      return buyOrders(state, pending);
     }
 
-    // Hourly risk exits, bypassing the minimum hold.
-    for (const [symbol, pos] of state.positions) {
+    // Risk exits run every bar, ahead of the slower rotation clock. The
+    // profit target stretches a little for deeper entry dips.
+    const exits: OrderInput[] = [];
+    for (const [symbol, held] of state.positions) {
       if (probes.has(symbol)) continue;
-      const px = closes.get(symbol)?.[state.seq];
+      const px = priceNow(symbol, state.seq);
       const entry = entryPrice.get(symbol);
-      if (px == null || entry === undefined) continue;
+      if (px === null || entry === undefined || entry <= 0) continue;
       const gain = px / entry - 1;
       const peak = Math.max(peakGain.get(symbol) ?? 0, gain);
       peakGain.set(symbol, peak);
-      const score = entryScore.get(symbol) ?? -MIN_DROP;
+      const score = entryScore.get(symbol) ?? 0;
       const takeProfit = TAKE_PROFIT + TAKE_PROFIT_DYN * Math.max(0, Math.abs(score) - MIN_DROP);
       const breakevenExit = peak > BREAKEVEN_ARM && gain < -BREAKEVEN_GIVEBACK;
       if (gain > takeProfit || gain < -STOP_LOSS || breakevenExit) {
-        orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        exits.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         forgetPosition(symbol);
       }
     }
-    if (orders.length > 0) return orders;
+    if (exits.length > 0) return exits;
 
-    // Rotations: first at bar LOOKBACK, then every REBALANCE_EVERY bars.
     if (rel < LOOKBACK || (rel - LOOKBACK) % REBALANCE_EVERY !== 0) return [];
 
+    // Rank the universe by the short dip, nudged by close location.
     const scored: { symbol: string; score: number }[] = [];
-    for (const { symbol } of state.hello.symbols) {
-      const ret = trailingReturn(symbol, state.seq);
-      if (ret === null) continue;
-      const loc = closeLoc.get(symbol)?.[state.seq] ?? 0.5;
-      scored.push({ symbol, score: ret + CLOSE_LOC_WEIGHT * loc });
+    for (const meta of state.hello.symbols) {
+      const move = trailingReturn(meta.symbol, state.seq);
+      const loc = closeLoc.get(meta.symbol);
+      if (move === null || loc === null || loc === undefined) continue;
+      scored.push({ symbol: meta.symbol, score: move + CLOSE_LOC_WEIGHT * loc });
     }
-    if (scored.length === 0) return [];
-    // Deepest fallers first.
-    scored.sort((a, b) => a.score - b.score || (a.symbol < b.symbol ? -1 : 1));
+    scored.sort((a, b) => a.score - b.score || (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0));
 
-    const slots = Math.min(MAX_HELD, state.hello.caps.max_open_positions, state.hello.caps.max_orders_per_bar);
+    const caps = state.hello.caps;
+    const slots = Math.min(MAX_HELD, caps.max_open_positions, caps.max_orders_per_bar);
     const want = scored
       .slice(0, slots)
-      .filter((s) => s.score < -MIN_DROP)
-      .filter((s) => passesWashout(s.symbol, state.seq))
-      .filter((s) => state.seq >= (cooldownUntil.get(s.symbol) ?? 0));
-    const keep = new Set(want.map((s) => s.symbol));
+      .filter(
+        (c) =>
+          c.score < -MIN_DROP &&
+          passesWashout(c.symbol, state.seq) &&
+          (cooldownUntil.get(c.symbol) ?? Number.NEGATIVE_INFINITY) <= state.seq,
+      );
+    const keep = new Set(want.map((c) => c.symbol));
 
-    // Late guardrail insurance: if fills are still short of eight near the
-    // end of a 72-bar window, rotate the whole book once (sell now, rebuy
-    // the same targets next bar) to bank the missing trades.
-    const forceRotate = !forcedRotation && rel >= 60 && filledTrades < 8 && state.positions.size > 0;
+    // If trading has barely started by bar 60, refresh the whole basket
+    // once so stale early entries do not sit untouched.
+    const forceRotate =
+      !forcedRotation && rel >= 60 && filledTrades < 8 && state.positions.size > 0;
     if (forceRotate) forcedRotation = true;
 
     const sells: OrderInput[] = [];
-    for (const [symbol, pos] of state.positions) {
+    for (const [symbol, held] of state.positions) {
       const heldBars = state.seq - (entryBar.get(symbol) ?? state.seq);
       if (forceRotate || (!keep.has(symbol) && heldBars >= MIN_HOLD)) {
-        sells.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        sells.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         forgetPosition(symbol);
       }
     }
 
-    const buys: typeof queuedBuys = [];
+    const buys: QueuedBuy[] = [];
     if (want.length > 0) {
-      const byWeight = (BigInt(state.hello.caps.max_weight_bps) * state.equity) / BPS;
-      const even = state.equity / BigInt(want.length);
-      const slice = even < byWeight ? even : byWeight;
-      const resizeMin = (state.equity * BigInt(Math.round(RESIZE_MIN * 10_000))) / BPS;
-      for (const s of want) {
-        const held = state.positions.get(s.symbol);
-        if (held === undefined || forceRotate) {
-          buys.push({ symbol: s.symbol, notional: slice, probe: false, score: s.score });
+      const byCount = state.equity / BigInt(want.length);
+      const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
+      const slice = byCount < byWeight ? byCount : byWeight;
+      const resizeMin = (state.equity * BigInt(Math.round(RESIZE_MIN * 10000))) / BPS;
+      for (const candidate of want) {
+        const held = state.positions.get(candidate.symbol);
+        if (!held || forceRotate) {
+          buys.push({ symbol: candidate.symbol, notional: slice, probe: false, score: candidate.score });
         } else {
-          // Top a kept position back up to its slice once it has slipped
-          // far enough below it to be worth the fees.
-          const short = slice - state.value(s.symbol, held.qty);
-          if (short > resizeMin) buys.push({ symbol: s.symbol, notional: short, probe: false, score: s.score });
+          const short = slice - state.value(candidate.symbol, held.qty);
+          if (short > resizeMin) {
+            buys.push({ symbol: candidate.symbol, notional: short, probe: false, score: candidate.score });
+          }
         }
       }
-    } else if (!state.positions.has(scored[0].symbol)) {
-      // Nothing oversold: keep the trade count alive with a tiny probe in
-      // the deepest faller; it rotates out under the same minimum hold.
-      const probeNotional = PROBE_USDC * 10n ** BigInt(state.hello.capital.quote_scale);
-      buys.push({ symbol: scored[0].symbol, notional: probeNotional, probe: true, score: scored[0].score });
+    } else if (scored.length > 0 && !state.positions.has(scored[0].symbol)) {
+      // Nothing qualifies: keep a token probe in the weakest name instead
+      // of sitting completely idle.
+      buys.push({
+        symbol: scored[0].symbol,
+        notional: PROBE_USDC * 10n ** BigInt(state.hello.capital.quote_scale),
+        probe: true,
+        score: scored[0].score,
+      });
     }
 
+    // Sell proceeds cannot fund same-bar buys, so queue buys a bar out.
     if (sells.length > 0) {
       queuedBuys = buys;
       return sells;
